@@ -16,6 +16,7 @@ import os
 import shutil
 import sys
 
+import numpy as np
 import torch
 import torch.nn as nn
 from ignite.contrib.handlers import ProgressBar
@@ -36,40 +37,56 @@ from monai.transforms import (
     SpatialPadd,
 )
 
+monai.utils.misc.MAX_SEED = np.uint32(2**32 - 1)
+monai.utils.set_determinism(seed=42)
+torch.manual_seed(42)
+np.random.seed(42)
 
 def get_xforms(mode="train", keys=("image", "label")):
-    """returns a composed transform for train/val/infer."""
 
     xforms = [
-        LoadImaged(keys, ensure_channel_first=True, image_only=True),
+        LoadImaged(keys, ensure_channel_first=True),
         Orientationd(keys, axcodes="LPS"),
-        Spacingd(keys, pixdim=(1.25, 1.25, 5.0), mode=("bilinear", "nearest")[: len(keys)]),
-        ScaleIntensityRanged(keys[0], a_min=-1000.0, a_max=500.0, b_min=0.0, b_max=1.0, clip=True),
+        Spacingd(keys, pixdim=(1.25, 1.25, 5.0), mode=("bilinear", "nearest")),
+        ScaleIntensityRanged(keys[0], a_min=-1000, a_max=500, b_min=0, b_max=1, clip=True),
     ]
+
     if mode == "train":
-        xforms.extend(
-            [
-                SpatialPadd(keys, spatial_size=(192, 192, -1), mode="reflect"),  # ensure at least 192x192
-                RandAffined(
-                    keys,
-                    prob=0.15,
-                    rotate_range=(0.05, 0.05, None),  # 3 parameters control the transform on 3 dimensions
-                    scale_range=(0.1, 0.1, None),
-                    mode=("bilinear", "nearest"),
-                ),
-                RandCropByPosNegLabeld(keys, label_key=keys[1], spatial_size=(192, 192, 16), num_samples=3),
-                RandGaussianNoised(keys[0], prob=0.15, std=0.01),
-                RandFlipd(keys, spatial_axis=0, prob=0.5),
-                RandFlipd(keys, spatial_axis=1, prob=0.5),
-                RandFlipd(keys, spatial_axis=2, prob=0.5),
-            ]
-        )
+
+        xforms.extend([
+            SpatialPadd(keys, spatial_size=(128, 128, -1)),
+
+            RandAffined(
+                keys,
+                prob=0.1,
+                rotate_range=(0.02, 0.02, 0.02),
+                scale_range=(0.05, 0.05, 0.0),
+                mode=("bilinear", "nearest")
+            ),
+
+            RandCropByPosNegLabeld(
+                keys,
+                label_key="label",
+                spatial_size=(128, 128, 32),
+                num_samples=4,
+                pos=3,
+                neg=1
+            ),
+
+            RandGaussianNoised(keys[0], prob=0.1, std=0.01),
+            RandFlipd(keys, spatial_axis=[0,1,2], prob=0.3),
+        ])
+
         dtype = (torch.float32, torch.uint8)
-    if mode == "val":
+
+    elif mode == "val":
         dtype = (torch.float32, torch.uint8)
-    if mode == "infer":
+
+    else:  # infer
         dtype = (torch.float32,)
-    xforms.extend([CastToTyped(keys, dtype=dtype)])
+
+    xforms.append(CastToTyped(keys, dtype=dtype))
+
     return monai.transforms.Compose(xforms)
 
 
@@ -78,28 +95,26 @@ def get_net():
 
     num_classes = 2
     net = monai.networks.nets.BasicUNet(
+
         spatial_dims=3,
         in_channels=1,
         out_channels=num_classes,
-        features=(32, 32, 64, 128, 256, 32),
+        features=(16, 32, 64, 128, 256, 32),
         dropout=0.1,
     )
     return net
 
 
 def get_inferer(_mode=None):
-    """returns a sliding window inference instance."""
-
-    patch_size = (192, 192, 16)
-    sw_batch_size, overlap = 2, 0.5
     inferer = monai.inferers.SlidingWindowInferer(
-        roi_size=patch_size,
-        sw_batch_size=sw_batch_size,
-        overlap=overlap,
+        roi_size=(128, 128, 32),
+        sw_batch_size=2,
+        overlap=0.5,
         mode="gaussian",
         padding_mode="replicate",
     )
     return inferer
+
 
 
 class DiceCELoss(nn.Module):
@@ -128,7 +143,7 @@ def train(data_folder=".", model_folder="runs"):
     amp = True  # auto. mixed precision
     keys = ("image", "label")
     train_frac, val_frac = 0.8, 0.2
-    n_train = int(train_frac * len(images)) + 1
+    n_train = int(train_frac * len(images))
     n_val = min(len(images) - n_train, int(val_frac * len(images)))
     logging.info(f"training: train {n_train} val {n_val}, folder: {data_folder}")
 
@@ -136,7 +151,7 @@ def train(data_folder=".", model_folder="runs"):
     val_files = [{keys[0]: img, keys[1]: seg} for img, seg in zip(images[-n_val:], labels[-n_val:])]
 
     # create a training data loader
-    batch_size = 2
+    batch_size = 8
     logging.info(f"batch size {batch_size}")
     train_transforms = get_xforms("train", keys)
     train_ds = monai.data.CacheDataset(data=train_files, transform=train_transforms)
@@ -161,7 +176,7 @@ def train(data_folder=".", model_folder="runs"):
     # create BasicUNet, DiceLoss and Adam optimizer
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     net = get_net().to(device)
-    max_epochs, lr, momentum = 500, 1e-4, 0.95
+    max_epochs, lr, momentum = 100, 1e-4, 0.95
     logging.info(f"epochs {max_epochs}, lr {lr}, momentum {momentum}")
     opt = torch.optim.Adam(net.parameters(), lr=lr)
 
@@ -289,7 +304,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     monai.config.print_config()
-    monai.utils.set_determinism(seed=0)
+    monai.utils.set_determinism()
     logging.basicConfig(stream=sys.stdout, level=logging.INFO)
 
     if args.mode == "train":
